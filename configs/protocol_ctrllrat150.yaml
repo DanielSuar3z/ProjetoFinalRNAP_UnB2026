@@ -1,0 +1,56 @@
+# Protocolo ResBO — escenario BIOPSO ctrllrat150_prod0 (LRAT + WECON)
+# Copia de configs/protocol.yaml (NO se toca: lo usan el toy y los tests).
+# Camara de controles: [RATE x 8 inyectores (sm3/d), LRAT x 4 productores (m3/d)]
+# 2026-11-23: WECON 0.85 en TODAS las simulaciones; la caja del productor es
+# CAUDAL de liquido (producerTarget LRAT), con piso de BHP de 350 bar en el deck.
+project: ResBO
+reservoir: egg-opm
+deck: run_bare_full_wecon       # WECON 0.85 (corte de agua; cierra el pozo)
+producer_control: LRAT
+n_injectors: 8
+n_producers: 4
+horizon_months: 120
+
+bounds:
+  rate: [0.0, 60.0]             # sm3/d por inyector
+  bhp:  [0.0, 150.0]            # con producerTarget LRAT esta caja es CAUDAL de liquido m3/d
+
+base_controls:
+  rate: 60.0
+  bhp: 150.0                    # m3/d de liquido por productor (clave bhp por compatibilidad)
+
+economics:
+  oil_revenue: 20.0
+  water_cost: 3.0
+  water_injection_cost: 0.8
+  annual_discount: 0.0
+
+budget:
+  metaheuristics: {pop: 30, iters: 10}                # 30*10 = 300 sims por run
+  bo: {batch: 15, iters: 18, pool: 4000, n_init: 30}  # 30+18*15 = 300 sims por run
+n_seeds: 5
+algorithms: [gwo, mfo, hgso, pso]
+
+# hiperparametros por algoritmo — DEFAULTS IGUALITOS a los del repo BIOPSO
+pso:
+  inertia: 0.7                  # w CONSTANTE, sin decay
+  cognitive: 1.5                # c1
+  social: 1.5                   # c2
+foa:
+  step: 0.1
+
+crm:
+  min_excitation: 50.0
+
+prior:
+  w0: 0.5
+  decay_obs: 30.0
+  use_full_crm: true
+
+analysis:
+  equivalence:
+    delta_frac: 0.02
+    ci: 0.90
+
+paths:
+  experiments: experiments

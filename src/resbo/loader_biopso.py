@@ -36,6 +36,8 @@ SPEC_HEADER = ["iteration", "agent",
 NPZ_KEYS = ("wpr", "wir", "time_days", "sim_index",
             "producer_wells", "injector_wells")
 
+TAGS = {"mfo", "gwo", "pso", "foa", "hgso", "random", "stosag", "bo", "bo_prior"}
+
 
 class SpecViolation(RuntimeError):
     """El artefacto de BIOPSO no cumple simlog_spec_v1."""
@@ -99,17 +101,49 @@ def _read_npz(path: str, n_rows: int, n_prod: int, n_inj: int):
     return np.asarray(wpr, dtype=float), np.asarray(z["time_days"], dtype=float)
 
 
+def resample_prod_curve(wpr_i: np.ndarray, time_days: np.ndarray,
+                        horizon: int) -> np.ndarray:
+    """Reinterpola una curva (n_prod, T) a `horizon` pasos regulares.
+
+    Las curvas reales de BIOPSO tienen 361 pasos irregulares (hasta el dia
+    ~3602) y el CRM exige exactamente n_prod*horizon. La malla va desde
+    t_end/horizon hasta t_end = time_days[-1], asi que el extremo final se
+    conserva; con time_days = 30*[1..horizon] tambien se conserva el inicial.
+    """
+    if horizon is None or int(horizon) < 1:
+        raise SpecViolation(f"horizon invalido: {horizon}")
+    horizon = int(horizon)
+    t = np.asarray(time_days, dtype=float)
+    curva = np.asarray(wpr_i, dtype=float)
+    if curva.ndim != 2 or t.ndim != 1 or t.shape[0] != curva.shape[1]:
+        raise SpecViolation(
+            f"curva {curva.shape} / time_days {t.shape}: longitudes no coherentes")
+    if t.size < 2 or np.any(np.diff(t) <= 0):
+        raise SpecViolation("time_days no es estrictamente creciente")
+    t_end = float(t[-1])
+    destino = np.linspace(t_end / horizon, t_end, horizon)
+    return np.vstack([np.interp(destino, t, curva[j])
+                      for j in range(curva.shape[0])]).ravel()
+
+
 def load_run(work_dir: str, algo: str, seed: int, db: SimDatabase,
              n_prod: int = 4, n_inj: int = 8,
-             controls: np.ndarray | None = None) -> int:
-    """Carga un run_XX/ de BIOPSO en `db`. Devuelve nº de SimRecords añadidas."""
+             controls: np.ndarray | None = None,
+             horizon: int | None = None) -> int:
+    """Carga un run_XX/ de BIOPSO en `db`. Devuelve nº de SimRecords añadidas.
+
+    Con `horizon` se remuestrean las curvas WPR a n_prod*horizon pasos usando
+    `time_days` del npz (necesario para el CRM del escenario ctrllrat).
+    """
     simlog = os.path.join(work_dir, "simlog.csv")
     if os.path.exists(simlog):
         rows = _read_simlog(simlog)
-        wpr, _ = _read_npz(os.path.join(work_dir, "sim_curves.npz"),
-                           len(rows), n_prod, n_inj)
+        wpr, time_days = _read_npz(os.path.join(work_dir, "sim_curves.npz"),
+                                   len(rows), n_prod, n_inj)
         for i, (it, _ag, ctrl, npv) in enumerate(rows):
-            db.add(algo, seed, it, ctrl, npv, prod_curve=wpr[i])
+            curva = (resample_prod_curve(wpr[i], time_days, horizon)
+                     if horizon is not None else wpr[i])
+            db.add(algo, seed, it, ctrl, npv, prod_curve=curva)
         return len(rows)
     return _load_rescue_run(work_dir, algo, seed, db, n_prod, controls)
 
@@ -180,19 +214,98 @@ def _load_rescue_run(work_dir: str, algo: str, seed: int, db: SimDatabase,
     return 1
 
 
-def load_harvest(root: str, db: SimDatabase, seed: int = 0) -> int:
-    """Recorre <root>/<algo>/run_XX/ (o run_XX sueltos) y carga todo.
+def _tag_en_nombre(nombre: str) -> str | None:
+    """Tag conocido si `nombre` es exactamente un tag o empieza por `tag_`."""
+    if nombre in TAGS:
+        return nombre
+    for tag in TAGS:
+        if nombre.startswith(tag + "_"):
+            return tag
+    return None
 
-    La etiqueta `algo` se toma del padre si es un tag conocido; si no, del
-    propio nombre de carpeta (convención coleta_s1 del spec §5).
+
+def _tag_del_anestro(dirpath: str, root: str) -> str | None:
+    """Tag conocido del ancestro mas cercano a `dirpath`, incluido el propio root.
+
+    Acepta `<root>/<algo>/run_XX`,
+    `<root>/<algo>_ctrllrat<tope>_prod0_n5_<fecha>/runs/run_XX` y, desde B.10,
+    `<root>` siendo directamente la carpeta del experimento: en ese caso el tag
+    se lee del nombre de root (antes se excluia y salia `run_01`).
     """
-    tags = {"mfo", "gwo", "pso", "foa", "hgso", "random", "stosag", "bo", "bo_prior"}
+    root_n = os.path.normpath(os.path.abspath(root))
+    tag_root = _tag_en_nombre(os.path.basename(root_n))
+    actual = os.path.dirname(os.path.normpath(os.path.abspath(dirpath)))
+    while True:
+        tag = _tag_en_nombre(os.path.basename(actual))
+        if tag is not None:
+            return tag
+        if os.path.normpath(actual) == root_n:
+            return tag_root
+        padre = os.path.dirname(actual)
+        if padre == actual:                 # root no es ancestro del run
+            return tag_root
+        actual = padre
+
+
+def _tiene_run(path: str, nivel: int = 0) -> bool:
+    """¿Esta carpeta contiene runs BIOPSO? (hasta 3 niveles, sin salir mucho)."""
+    if nivel > 2 or not os.path.isdir(path):
+        return False
+    for entry in os.listdir(path):
+        hijo = os.path.join(path, entry)
+        if not os.path.isdir(hijo):
+            continue
+        if entry == "runs" or re.fullmatch(r"run_\d+", entry):
+            return True
+        if _tiene_run(hijo, nivel + 1):
+            return True
+    return False
+
+
+def _indice_experimento(dirpath: str, root: str) -> int:
+    """Indice alfabetico de la carpeta del experimento (hijo directo de root).
+
+    Se ignoran hijos que no son experimentos (p.ej. la carpeta `db` que el
+    propio pipeline crea dentro de root), para que el indice no dependa de
+    artefactos ajenos a la colecta.
+    """
+    root_n = os.path.abspath(root)
+    try:
+        primera = os.path.relpath(os.path.abspath(dirpath), root_n).split(os.sep)[0]
+    except ValueError:
+        return 0
+    if primera == ".." or not os.path.isdir(os.path.join(root_n, primera)):
+        return 0
+    hijos = sorted(d for d in os.listdir(root_n)
+                   if os.path.isdir(os.path.join(root_n, d))
+                   and _tiene_run(os.path.join(root_n, d)))
+    return hijos.index(primera) if primera in hijos else 0
+
+
+def load_harvest(root: str, db: SimDatabase, seed: int | None = None,
+                 horizon: int | None = None) -> int:
+    """Recorre <root>/<experimento>/runs/run_XX (o run_XX sueltos) y carga todo.
+
+    `algo` se toma del ancestro mas cercano con un tag conocido (seguido de `_`
+    o fin), no del padre inmediato: asi `pso_ctrllrat150_prod0_n5_...` etiqueta
+    `pso` en vez de `run_01`. Si no hay tag, se mantiene la convencion antigua
+    del nombre de carpeta (`coleta_s1/<algo>/run_XX`, `run_XX` sueltos).
+
+    Si `seed` es None se deriva de la carpeta del experimento y del run:
+    `seed = indice_experimento*100 + run_id`, para que dos experimentos con el
+    mismo algoritmo no compartan pares (algo, seed).
+    """
     total = 0
     for dirpath, _dirnames, filenames in sorted(os.walk(root)):
         if "simlog.csv" in filenames or "well_curves.csv" in filenames:
-            parent = os.path.basename(os.path.dirname(os.path.normpath(dirpath)))
-            algo = parent if parent in tags else os.path.basename(dirpath)
-            total += load_run(dirpath, algo, seed, db)
+            nombre = os.path.basename(os.path.normpath(dirpath))
+            algo = _tag_del_anestro(dirpath, root) or nombre
+            s = seed
+            if s is None:
+                m = re.search(r"run[_-]?(\d+)$", nombre)
+                run_id = int(m.group(1)) if m else 0
+                s = _indice_experimento(dirpath, root) * 100 + run_id
+            total += load_run(dirpath, algo, s, db, horizon=horizon)
     if total == 0:
         raise SpecViolation(f"{root}: no encontre ningun run BIOPSO "
                             f"(simlog.csv / well_curves.csv)")

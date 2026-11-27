@@ -17,6 +17,9 @@ Nota de consistencia (mock vs real): en el MockSimulator `prod_curve` es la
 tasa de LIQUIDO; en el sim_curves.npz real la curva es `wpr` (tasa de AGUA).
 El CRM modela la produccion total; del lado real la salvedad se documenta en
 meta_json (curva_source="wpr") y se decide con datos delante (ver CHANGELOG).
+Las ultimas n_prod columnas de X son el control del productor (BHP o LRAT
+segun protocolo): la matematica del CRM no cambia, esa columna alimenta el
+mismo regresor lineal de siempre.
 
 Uso:
     python scripts/fit_crm.py --harvest experiments/coleta_s1 --tag crm_v1
@@ -44,8 +47,9 @@ from resbo.prior.crm import CRMModel, save_crm_npz       # noqa: E402
 
 
 # ---------------------------------------------------------------------- datos
-def db_from_harvest(harvest_root: str, out_db_dir: str) -> SimDatabase:
-    """Carga el arbol BIOPSO y deja SOLO la ruta A (simlog) para el CRM.
+def db_from_harvest(harvest_roots: list[str], out_db_dir: str,
+                    horizon: int) -> SimDatabase:
+    """Carga los arboles BIOPSO y deja SOLO la ruta A (simlog) para el CRM.
 
     La ruta B (rescate) aporta 1 fila/corrida con curvas de longitud ajena al
     horizon del protocolo: util para entrenar el BNN, inutil para identificar
@@ -53,12 +57,12 @@ def db_from_harvest(harvest_root: str, out_db_dir: str) -> SimDatabase:
     """
     from resbo.loader_biopso import load_harvest
     db = SimDatabase(out_db_dir)
-    n = load_harvest(harvest_root, db)
+    n = sum(load_harvest(h, db, horizon=horizon) for h in harvest_roots)
     kept = [r for r in db.records if r.iteration >= 0 and r.prod_curve is not None]
     db.records, db._next_id = kept, len(kept)
     db.save()
     print(f"harvest: {n} sims cargadas | {len(kept)} de ruta A (con simlog) "
-          f"disponibles para CRM")
+          f"disponibles para CRM (horizonte {horizon})")
     return db
 
 
@@ -94,8 +98,11 @@ def fit_and_gate(db: SimDatabase, protocol: Protocol, r2_min: float,
     mask = (crm.fit_r2 >= r2_min).astype("int8")
 
     stats = {"n_sims_fit": int(X.shape[0]),
-             "horizon": protocol.horizon, "late_frac": late_frac,
-             "min_excitation": min_exc,
+              "horizon": protocol.horizon, "late_frac": late_frac,
+              "control_productor": protocol.d.get("producer_control", "BHP"),
+              "columnas_control_productor": "BHP o LRAT según protocolo",
+              "min_excitation": min_exc,
+
              "excitation_frac_por_inyector": [round(float(f), 3) for f in frac],
              "avisos_excitacion": avisos,
              "r2_por_pozo": [round(float(r), 4) for r in crm.fit_r2],
@@ -176,7 +183,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--harvest", help="arbol de runs BIOPSO (coleta_s1 / harvest)")
+    g.add_argument("--harvest", nargs="+",
+                   help="uno o mas arboles de runs BIOPSO (coleta_s1 / harvest)")
     g.add_argument("--db", help="carpeta SimDatabase local (simulations.csv)")
     g.add_argument("--self-check", action="store_true",
                    help="fixture sintetico end-to-end (sin datos reales)")
@@ -200,7 +208,8 @@ def main():
 
     if args.harvest:
         db = db_from_harvest(args.harvest,
-                             args.db_out or os.path.join(args.out_dir, f"{args.tag}_db"))
+                             args.db_out or os.path.join(args.out_dir, f"{args.tag}_db"),
+                             proto.horizon)
         curva_source = "wpr"          # sim_curves.npz real = tasa de AGUA
     else:
         db = SimDatabase.load(args.db)
@@ -223,7 +232,8 @@ def main():
     print(f"  score calib_v1: Spearman holdout {calib['spearman_holdout_calib']:+.3f} "
           f"(legacy {calib['spearman_holdout_legacy']:+.3f})")
 
-    meta = {"fuente": args.harvest or args.db, "curva_source": curva_source,
+    meta = {"fuente": ", ".join(args.harvest) if args.harvest else args.db,
+            "protocolo": args.protocol, "curva_source": curva_source,
             "protocol_reservoir": proto.d.get("reservoir"), "tau_full": tau_full,
             **stats, "score": calib}
     npz = save_crm_npz(os.path.join(args.out_dir, f"{args.tag}.npz"), crm, mask, meta)

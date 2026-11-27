@@ -184,6 +184,85 @@ def test_loader_rejects_bad_artifacts():
             pass
 
 
+def test_load_harvest_ctrllrat_etiquetas_y_seeds():
+    """Experimentos <algo>_ctrllrat... -> algo correcto y 4 pares (algo, seed)."""
+    import tempfile
+    from resbo.database import SimDatabase
+    from resbo.loader_biopso import load_harvest, make_synthetic_run
+    p = _proto()
+    sim = MockSimulator(p, seed=11)
+    with tempfile.TemporaryDirectory() as td:
+        for algo in ("pso", "gwo"):
+            base = os.path.join(td, f"{algo}_ctrllrat150_prod0_n5_20261120_000000",
+                                "runs")
+            for k in (1, 2):
+                make_synthetic_run(os.path.join(base, f"run_{k:02d}"), sim, p,
+                                   seed=k, n_sims=4, agents_per_round=2)
+        db = SimDatabase(os.path.join(td, "db"))
+        assert load_harvest(td, db) == 16
+        assert {r.algo for r in db.records} == {"pso", "gwo"}
+        pares = {(r.algo, r.seed) for r in db.records}
+        assert len(pares) == 4, pares
+        assert {(r.algo, r.seed) for r in db.records if r.algo == "gwo"} == \
+            {("gwo", 1), ("gwo", 2)}
+
+
+def test_load_harvest_root_es_el_experimento():
+    """B.10: si --harvest apunta al experimento, el tag no se pierde."""
+    import tempfile
+    from resbo.database import SimDatabase
+    from resbo.loader_biopso import load_harvest, make_synthetic_run
+    p = _proto()
+    sim = MockSimulator(p, seed=13)
+    with tempfile.TemporaryDirectory() as td:
+        exps = {}
+        for algo in ("pso", "gwo"):
+            exp = os.path.join(td, f"{algo}_ctrllrat150_prod0_n5_20261120_000000")
+            exps[algo] = exp
+            for k in (1, 2):
+                make_synthetic_run(os.path.join(exp, "runs", f"run_{k:02d}"),
+                                   sim, p, seed=k, n_sims=4, agents_per_round=2)
+        db = SimDatabase(os.path.join(td, "db"))
+        for algo in ("pso", "gwo"):
+            load_harvest(exps[algo], db)
+        algos = {r.algo for r in db.records}
+        assert algos == {"pso", "gwo"}
+        assert not any(a.startswith("run_") for a in algos)
+        assert {(r.algo, r.seed) for r in db.records} == \
+            {("pso", 1), ("pso", 2), ("gwo", 1), ("gwo", 2)}
+
+
+def test_loader_resample_361_irregulares():
+    """361 pasos irregulares -> n_prod*120, con los extremos conservados."""
+    import csv as _csv
+    import tempfile
+    from resbo.database import SimDatabase
+    from resbo.loader_biopso import SPEC_HEADER, load_run
+    with tempfile.TemporaryDirectory() as td:
+        n_sims, T, horizon = 2, 361, 120
+        rng = np.random.default_rng(0)
+        days = np.linspace(30.0, 3600.0, T)
+        days[1:-1] += rng.uniform(-1.0, 1.0, T - 2)   # irregular, extremos fijos
+        wpr = np.tile(np.linspace(10.0, 50.0, T), (n_sims, 4, 1))
+        wir = np.ones((n_sims, 8, T))
+        with open(os.path.join(td, "simlog.csv"), "w", newline="") as f:
+            w = _csv.writer(f)
+            w.writerow(SPEC_HEADER)
+            for i in range(n_sims):
+                w.writerow([1, i] + ["1.0"] * 12 + [repr(float(100.0 + i))])
+        np.savez_compressed(os.path.join(td, "sim_curves.npz"),
+                            wpr=wpr, wir=wir, time_days=days,
+                            sim_index=np.arange(n_sims),
+                            producer_wells=np.array("p1 p2 p3 p4".split()),
+                            injector_wells=np.array([f"i{i}" for i in range(8)]))
+        db = SimDatabase(os.path.join(td, "db"))
+        assert load_run(td, "gwo", 7, db, horizon=horizon) == n_sims
+        curvas = [r.prod_curve for r in db.records]
+        assert all(c.shape == (4 * horizon,) for c in curvas)
+        assert np.allclose(curvas[0].reshape(4, horizon)[:, -1], wpr[0, :, -1])
+        assert np.allclose(curvas[0].reshape(4, horizon)[:, 0], wpr[0, :, 0])
+
+
 def test_loader_rescue_run():
     """Ruta B (rescate T-B4): well_curves.csv + best_controls.json -> 1 fila."""
     import tempfile
@@ -226,6 +305,34 @@ def test_bnn_save_load_roundtrip():
     assert (m2.x_sd > 0).all()
     mu, sd = m2.predict(X, mc_samples=8)
     assert mu.shape == (40,) and (sd >= 0).all()
+
+
+def test_train_bnn_split_run_y_metricas():
+    """El split run saca grupos (algo, seed) completos; metricas sin scipy."""
+    import importlib.util
+    import tempfile
+    from resbo.database import SimDatabase
+    spec = importlib.util.spec_from_file_location(
+        "train_bnn_cli",
+        os.path.join(os.path.dirname(__file__), "..", "scripts", "train_bnn.py"))
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    with tempfile.TemporaryDirectory() as td:
+        db = SimDatabase(td)
+        for algo in ("gwo", "pso"):
+            for seed in range(1, 6):
+                for k in range(4):
+                    db.add(algo, seed, k + 1, np.ones(12), float(seed * 100 + k))
+        _X, y, recs = db.controls_npv()
+        ti, vi = cli._split_indices(recs, "run", 0.2, 12345)
+        tr = {(recs[i].algo, recs[i].seed) for i in ti}
+        va = {(recs[i].algo, recs[i].seed) for i in vi}
+        assert tr.isdisjoint(va)
+        assert all(sum(1 for r in recs if (r.algo, r.seed) == g) == 4 for g in va)
+    m = cli._metrics(y * 1.01 + 1.0, y, float(np.ptp(y)))
+    assert {"nrmse", "r2", "spearman", "mae_top25", "medae"} <= set(m)
+    assert abs(m["spearman"] - 1.0) < 1e-9
+    assert m["medae"] >= 0.0
 
 
 def test_crm_npz_roundtrip_and_mask():
@@ -333,6 +440,129 @@ def test_crm_bhp_regressor_and_row_constraint():
     res = Q - A @ sol
     r2_old = 1 - (res ** 2).sum(0) / ((Q - Q.mean(0)) ** 2).sum(0)
     assert r2_old.min() < 0.7, r2_old
+
+
+def _cli(script: str, args: list[str], timeout: int = 300):
+    """Ejecuta un script de scripts/ en subprocess y devuelve CompletedProcess."""
+    import subprocess
+    path = os.path.join(os.path.dirname(__file__), "..", "scripts", script)
+    return subprocess.run([sys.executable, path] + args,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def test_train_bnn_db_from_harvest_roundtrip():
+    """B.11.3: la BD que crea --harvest debe recargarse con --db."""
+    import re
+    import tempfile
+    from resbo.database import SimDatabase
+    from resbo.loader_biopso import make_synthetic_run
+    from resbo.simulator import MockSimulator
+    p = _proto()
+    sim = MockSimulator(p, seed=17)
+    rapidas = ["--protocol", CFG, "--split", "run", "--gate", "-1",
+               "--epochs", "10", "--hidden", "4", "--n-models", "1",
+               "--gate-splits", "1"]
+    with tempfile.TemporaryDirectory() as td:
+        exp = os.path.join(td, "gwo_ctrllrat150_prod0_n5_20261120_000000")
+        for k in (1, 2):
+            make_synthetic_run(os.path.join(exp, "runs", f"run_{k:02d}"),
+                               sim, p, seed=k, n_sims=20, agents_per_round=5)
+        r1 = _cli("train_bnn.py", ["--harvest", exp, "--out-dir",
+                                   os.path.join(td, "out"), "--tag", "dbtest"]
+                  + rapidas)
+        assert r1.returncode == 0, r1.stderr
+        dbdir = os.path.join(td, "out", "dbtest_db")
+        assert os.path.exists(os.path.join(dbdir, "simulations.csv"))
+        r2 = _cli("train_bnn.py", ["--db", dbdir, "--out-dir",
+                                   os.path.join(td, "out2"), "--tag", "dbtest2"]
+                  + rapidas)
+        assert r2.returncode == 0, r2.stderr
+        n1 = int(re.search(r"dataset: (\d+) sims", r1.stdout).group(1))
+        n2 = int(re.search(r"dataset: (\d+) sims", r2.stdout).group(1))
+        assert n1 == n2 == 40
+        assert len(SimDatabase.load(dbdir).records) == 40
+
+
+def test_train_bnn_gate_splits_mediana():
+    """B.11.2: K splits consecutivos, gate sobre la mediana; row lo ignora."""
+    import json
+    import tempfile
+    from resbo.database import SimDatabase
+    rapidas = ["--protocol", CFG, "--gate", "-1", "--epochs", "10",
+               "--hidden", "4", "--n-models", "1"]
+    with tempfile.TemporaryDirectory() as td:
+        db = SimDatabase(td)
+        for algo in ("gwo", "pso"):
+            for seed in range(1, 5):
+                for k in range(5):
+                    db.add(algo, seed, k + 1, np.linspace(0, 60, 12) + seed,
+                           float(seed * 100 + k))
+        db.save()
+        r = _cli("train_bnn.py", ["--db", td, "--split", "run", "--gate-splits", "3",
+                                  "--out-dir", os.path.join(td, "k3"), "--tag", "k3"]
+                 + rapidas)
+        assert r.returncode == 0, r.stderr
+        m = json.load(open(os.path.join(td, "k3", "k3_metrics.json")))
+        assert m["gate_splits"] == 3
+        assert [s["split_seed"] for s in m["splits"]] == [12345, 1, 2]
+        assert len(m["gate_por_split"]) == 3
+        assert abs(m["gate_value"] -
+                   float(np.median(m["gate_por_split"]))) < 1e-12
+        assert os.path.exists(os.path.join(td, "k3", "k3.npz"))
+
+        r2 = _cli("train_bnn.py", ["--db", td, "--split", "row", "--gate-splits", "3",
+                                   "--out-dir", os.path.join(td, "row"), "--tag", "row"]
+                  + rapidas)
+        assert r2.returncode == 0, r2.stderr
+        m2 = json.load(open(os.path.join(td, "row", "row_metrics.json")))
+        assert m2["gate_splits"] == 1 and len(m2["gate_por_split"]) == 1
+
+
+def test_export_deploy_sin_prior():
+    """B.11.1: sin prior, un CRM reprobado no aborta y no se copia; sin el flag, 2."""
+    import json
+    import tempfile
+    from resbo.database import SimDatabase
+    from resbo.models.bnn import BnnEnsemble
+    from resbo.prior import save_crm_npz
+    with tempfile.TemporaryDirectory() as td:
+        dbdir = os.path.join(td, "db")
+        db = SimDatabase(dbdir)
+        for i in range(32):
+            db.add("gwo", 1, i + 1, np.linspace(0, 60, 12), float(1e7 + i))
+        db.save()
+        crm = CRMModel(8, 4)
+        crm.fit_r2 = np.full(4, 0.2)
+        crmp = os.path.join(td, "crm_v1.npz")
+        save_crm_npz(crmp, crm, np.zeros(4, dtype="int8"),
+                     meta={"fuente": "test"})
+        json.dump({"gate_pass": False, "gate_nrmse": 0.2},
+                  open(os.path.join(td, "crm_v1_metrics.json"), "w"))
+        Xb = np.random.default_rng(0).random((12, 3))
+        bnn = BnnEnsemble(n_models=1, hidden=(4, 4), seed=0)
+        bnn.fit_norm_stats(Xb)
+        bnn.fit(Xb, Xb[:, 0], epochs=5)
+        bnnp = os.path.join(td, "bnn_v1.npz")
+        bnn.save_npz(bnnp)
+        json.dump({"gate_metric": "spearman", "gate": 0.7, "gate_pass": True,
+                   "gate_value": 0.9, "gate_splits": 5,
+                   "val": {"spearman": 0.5}},
+                  open(os.path.join(td, "bnn_v1_metrics.json"), "w"))
+        base = ["--db", dbdir, "--protocol", CFG, "--bnn", bnnp]
+        r1 = _cli("export_deploy.py", base + ["--sin-prior", "--crm", crmp,
+                                              "--out-dir", os.path.join(td, "d1")])
+        assert r1.returncode == 0, r1.stderr
+        assert not os.path.exists(os.path.join(td, "d1", "crm_v1.npz"))
+        assert os.path.exists(os.path.join(td, "d1", "data_v1.npz"))
+        assert os.path.exists(os.path.join(td, "d1", "bnn_v1.npz"))
+        man = json.load(open(os.path.join(td, "d1", "deploy_manifest.json")))
+        assert man["prior"] == "deshabilitado"
+        assert man["crm"]["motivo"] == "gate CRM fallido"
+        assert man["archivos"]["crm_v1.npz"] is None
+
+        r2 = _cli("export_deploy.py", base + ["--crm", crmp,
+                                              "--out-dir", os.path.join(td, "d2")])
+        assert r2.returncode == 2, (r2.stdout, r2.stderr)
 
 
 def test_equivalence_bootstrap_distingue_equivalencia_de_no_significancia():
