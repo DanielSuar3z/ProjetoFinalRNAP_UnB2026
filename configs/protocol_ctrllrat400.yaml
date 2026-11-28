@@ -29,7 +29,7 @@ budget:
   metaheuristics: {pop: 30, iters: 10}                # 30*10 = 300 sims por run
   bo: {batch: 15, iters: 18, pool: 4000, n_init: 30}  # 30+18*15 = 300 sims por run
 n_seeds: 5
-algorithms: [gwo, mfo, hgso, pso]
+algorithms: [gwo, mfo, hgso, pso, foa]   # FOA anadido a la S1 el 2026-11-28
 
 # hiperparametros por algoritmo — DEFAULTS IGUALITOS a los del repo BIOPSO
 pso:
