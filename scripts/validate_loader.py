@@ -5,7 +5,9 @@ conteos, shapes y el cruce de invariantes. Sale con codigo != 0 si algo
 viola la spec (o si `--self-check` falla).
 
 Uso:
-    python scripts/validate_loader.py <ruta_run_o_harvest> [--seed N]
+    python scripts/validate_loader.py <ruta_run_o_harvest> [--protocol YAML]
+    python scripts/validate_loader.py --harvest <D>/cap150 \
+        --protocol configs/protocol_ctrllrat150.yaml
     python scripts/validate_loader.py --self-check     # fixture sintetico
 """
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from collections import Counter
 
 import numpy as np
 
@@ -26,6 +29,9 @@ from resbo.loader_biopso import (SpecViolation, load_harvest,  # noqa: E402
 
 
 def _report(db: SimDatabase):
+    pares = Counter((r.algo, r.seed) for r in db.records)
+    print(f"  pares (algo, seed): {len(pares)} "
+          f"{dict(sorted(pares.items()))}")
     by_algo = {}
     for r in db.records:
         by_algo.setdefault(r.algo, []).append(r)
@@ -115,24 +121,37 @@ def main():
     import argparse
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("path", nargs="?", help="run_XX/ o arbol de coleta")
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--harvest", nargs="+",
+                    help="uno o mas arboles de coleta (alternativa a <ruta>)")
+    ap.add_argument("--protocol", default=os.path.join(ROOT, "configs", "protocol.yaml"),
+                    help="protocolo: horizonte del remuestreo de curvas")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="semilla fija; por defecto se deriva de experimento y run")
     ap.add_argument("--self-check", action="store_true")
     args = ap.parse_args()
 
     if args.self_check:
         sys.exit(_self_check())
-    if not args.path:
-        ap.error("falta <ruta> o --self-check")
+    if not args.path and not args.harvest:
+        ap.error("falta <ruta>, --harvest o --self-check")
 
+    from resbo.config import Protocol
+    horizon = Protocol.load(args.protocol).horizon
     db = SimDatabase(os.path.join(tempfile.gettempdir(), "validate_loader_db"))
     try:
-        if os.path.exists(os.path.join(args.path, "simlog.csv")) or \
-           os.path.exists(os.path.join(args.path, "well_curves.csv")):
-            n = load_run(args.path, "desconocido", args.seed, db)
+        if args.harvest:
+            n = sum(load_harvest(h, db, seed=args.seed, horizon=horizon)
+                    for h in args.harvest)
+            print(f"harvest {', '.join(args.harvest)}: {n} filas "
+                  f"(horizonte {horizon})")
+        elif os.path.exists(os.path.join(args.path, "simlog.csv")) or \
+             os.path.exists(os.path.join(args.path, "well_curves.csv")):
+            n = load_run(args.path, "desconocido",
+                         args.seed if args.seed is not None else 0, db)
             print(f"run unico: {n} filas")
         else:
-            n = load_harvest(args.path, db, seed=args.seed)
-            print(f"harvest {args.path}: {n} filas")
+            n = load_harvest(args.path, db, seed=args.seed, horizon=horizon)
+            print(f"harvest {args.path}: {n} filas (horizonte {horizon})")
     except SpecViolation as e:
         print(f"SPEC VIOLATION:\n{e}")
         sys.exit(1)

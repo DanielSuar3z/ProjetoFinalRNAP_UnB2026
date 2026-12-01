@@ -37,7 +37,9 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 from resbo.analysis.compare import (ARMS_CANON, load_arm,  # noqa: E402
-                                    run_compare)
+                                     run_compare)
+from resbo.analysis.metrics import auc                    # noqa: E402
+
 
 CABECERA_SIMLOG = ("iteration,agent,inje_1,inje_2,inje_3,inje_4,inje_5,inje_6,"
                    "inje_7,inje_8,prod_1,prod_2,prod_3,prod_4,npv")
@@ -109,6 +111,11 @@ def _self_check() -> int:
     h = a_pri.histories[1]
     assert h[-1][0] == 10, f"AUC resbo deberia ser a 10 sims, es {h[-1][0]}"
     assert a_foa.histories[1][-1][0] == 6
+    # B.12: antes habia un punto por ronda de convergence (sin la ronda 0 del
+    # BO); ahora hay un punto por sim del simlog, por eso len(h)==10 y su AUC
+    # es la media del maximo acumulado en vez de un promedio por iteracion.
+    assert len(h) == 10, f"historia por sim deberia tener 10 puntos: {len(h)}"
+    assert abs(auc(h) - float(np.mean([v for _, v in h]))) < 1e-9
     # 3) estadistica: bo_prior > foa con efecto positivo y p pequeno
     res = run_compare(arms, os.path.join(d, "out"), ref="bo_prior",
                       delta_frac=0.02)
