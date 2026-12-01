@@ -2,9 +2,14 @@
 
 Entra por el MISMO format que deja el harness de BIOPSO en cada brazo:
 
-    <dir>/results.csv          run_id,npv_final,elapsed_seconds,timestamp
-    <dir>/run_XX/convergence.csv   iteration,best_npv      (opcional, p/AUC)
-    <dir>/run_XX/simlog.csv        contrato simlog_spec_v1 (opcional, p/AUC)
+    <dir>/results.csv              run_id,npv_final,elapsed_seconds,timestamp
+    <dir>/runs/run_XX/convergence.csv  iteration,best_npv  (opcional, p/AUC)
+    <dir>/runs/run_XX/simlog.csv       contrato simlog_spec_v1 (p/AUC)
+    <dir>/run_XX/...                    layout plano, compatible
+
+B.12: la historia de AUC se construye por SIMULACION desde simlog.csv, no
+por iteracion desde convergence.csv: el BO no trae la ronda 0 en convergence
+y eso regalaba sus primeras sims. convergence.csv queda solo como control.
 
 Los brazos de la coleta S1 (mfo/gwo/pso/foa, 5 seeds) y los de S3
 (bo_prior/bo_solo, N=20 con contingencia 16->12) conviven aqui: la unica
@@ -15,10 +20,10 @@ solo quedan fuera del AUC (no tienen convergence/simlog), y asi se reporta.
 Politicas honestas (verificado por tests):
   * run_id duplicado en results.csv -> gana la ULTIMA fila (un re-intento
     registra al final; el harness normaliza borrando, pero no confiamos).
-  * AUC en unidades de SIMULACIONES, no de iteraciones: la geometria de
-    rondas es distinta por brazo (15x6 classico vs 10+5x16 del BO), y solo
-    el conteo de sims del simlog hace la comparacion justa. Sin simlog, la
-    fila converge en iteraciones y se marca AUC=nan en vez de mentir.
+   * AUC en unidades de SIMULACIONES, no de iteraciones: un punto por fila del
+     simlog (best-so-far acumulado) y convergence.csv solo como control de
+     coherencia. Sin simlog o sin convergence se marca AUC=nan en vez de mentir.
+
   * Mann-Whitney bilateral + r_rb del proyecto (analysis/metrics.py): la
     MISMA funcion que valido la demo toy, no una reimplementacion.
 """
@@ -53,56 +58,52 @@ class ArmData:
         return np.array([auc(h) for h in self.histories.values()], float)
 
 
-def _cum_sims_por_iteracion(simlog_path: str) -> dict[int, int]:
-    """iteration -> sims ACUMULADAS hasta esa ronda, contado del simlog real.
+def _historia(run_dir: str) -> list[tuple[int, float]] | None:
+    """[(n_sims, best_npv)] por simulacion, o None si no hay artefactos.
 
-    Cubre las dos geometrias (clasica sin ronda 0; resbo con ronda 0 DoE)
-    sin hardcodear agents/n_init: el conteo de filas ES la moneda."""
-    acum: dict[int, int] = {}
-    conteo: dict[int, int] = {}
-    with open(simlog_path, newline="") as f:
+    B.12: el simlog manda (orden plano, una fila = una sim). convergence.csv
+    solo verifica que no inventa rondas y que su ultimo best cuadra con el
+    maximo del simlog (1 USD de tolerancia). Asi la ronda 0 del BO cuenta.
+    """
+    conv = os.path.join(run_dir, "convergence.csv")
+    slog = os.path.join(run_dir, "simlog.csv")
+    if not os.path.exists(conv) or not os.path.exists(slog):
+        return None
+    npvs, iters = [], set()
+    with open(slog, newline="") as f:
         rdr = csv.reader(f)
-        next(rdr, None)                      # cabecera
+        next(rdr, None)                      # cabecera simlog_spec_v1
+        for row in rdr:
+            if not row:
+                continue
+            iters.add(int(float(row[0])))
+            npvs.append(float(row[-1]))      # ultima columna: npv
+    if not npvs:
+        return None
+    mejor = np.maximum.accumulate(np.asarray(npvs, float))
+    puntos = [(i + 1, float(v)) for i, v in enumerate(mejor)]
+
+    ultimo_conv = None
+    with open(conv, newline="") as f:
+        rdr = csv.reader(f)
+        next(rdr, None)                      # iteration,best_npv
         for row in rdr:
             if not row:
                 continue
             it = int(float(row[0]))
-            conteo[it] = conteo.get(it, 0) + 1
-    for it in sorted(conteo):
-        acum[it] = (acum[it - 1] if (it - 1) in acum else 0) + conteo[it]
-    return acum
-
-
-def _historia(run_dir: str) -> list[tuple[int, float]] | None:
-    """[(n_sims, best_npv)] del run, o None si no hay artefactos (rescate)."""
-    conv = os.path.join(run_dir, "convergence.csv")
-    slog = os.path.join(run_dir, "simlog.csv")
-    if not os.path.exists(conv):
+            if it not in iters:              # ronda que el simlog no registro
+                return None
+            ultimo_conv = float(row[1])
+    if ultimo_conv is None or abs(ultimo_conv - mejor[-1]) > 1.0:
         return None
-    puntos: list[tuple[int, float]] = []
-    if os.path.exists(slog):
-        cum = _cum_sims_por_iteracion(slog)
-        with open(conv, newline="") as f:
-            rdr = csv.reader(f)
-            hdr = next(rdr, None) or []
-            for row in rdr:
-                if not row:
-                    continue
-                it = int(float(row[0]))
-                if it not in cum:            # convergence dice una ronda que
-                    return None              # el simlog no registro: no mezclar
-                puntos.append((cum[it], float(row[1])))
-    else:
-        return None                          # sin simlog: AUC en iteraciones
-        # seria injusto contra el brazo BO; mejor nan explicito
-    return puntos or None
+    return puntos
 
 
 def load_arm(name: str, path: str) -> ArmData:
     """`path` es un directorio de brazo (con results.csv) o un results.csv.
 
-    Si es un directorio, busca los run_XX/ hermanos para convergence/simlog
-    (el layout de run_generic.py y de COLECTA_S1/S3)."""
+    Busca `base/runs/run_XX` (layout real de la colecta) y, si no existe,
+    `base/run_XX` (layout plano del fixture y de S3 antiguo)."""
     if os.path.isfile(path):
         results = path
         base = os.path.dirname(path)
@@ -118,7 +119,10 @@ def load_arm(name: str, path: str) -> ArmData:
             por_run[int(float(row["run_id"]))] = float(row["npv_final"])
     for rid in sorted(por_run):              # ultima fila gana (re-intento)
         arm.npvs.append(por_run[rid])
-        hist = _historia(os.path.join(base, f"run_{rid:02d}"))
+        nombre = f"run_{rid:02d}"
+        anidado = os.path.join(base, "runs", nombre)
+        run_dir = anidado if os.path.isdir(anidado) else os.path.join(base, nombre)
+        hist = _historia(run_dir)
         if hist is None:
             arm.sin_curvas.append(rid)
         else:

@@ -406,6 +406,88 @@ def test_compare_arms_selfcheck():
     assert p["comparacion"] == "a vs b" and p["r_biserial"] > 0
 
 
+def _brazo_b12(base: str, npvs, iters, conv_rows, layout: str = "plano"):
+    """Fixture minimo de un run con simlog + convergence (B.12)."""
+    import csv as _csv
+    from resbo.loader_biopso import SPEC_HEADER
+    os.makedirs(base, exist_ok=True)
+    if layout == "runs":
+        rdir = os.path.join(base, "runs", "run_01")
+    else:
+        rdir = os.path.join(base, "run_01")
+    os.makedirs(rdir, exist_ok=True)
+    with open(os.path.join(rdir, "simlog.csv"), "w", newline="") as f:
+        w = _csv.writer(f)
+        w.writerow(SPEC_HEADER)
+        for it, v in zip(iters, npvs):
+            w.writerow([it, 0] + ["1.0"] * 12 + [repr(float(v))])
+    if conv_rows is not None:
+        with open(os.path.join(rdir, "convergence.csv"), "w", newline="") as f:
+            w = _csv.writer(f)
+            w.writerow(["iteration", "best_npv"])
+            for it, best in conv_rows:
+                w.writerow([it, repr(float(best))])
+    with open(os.path.join(base, "results.csv"), "w", newline="") as f:
+        w = _csv.writer(f)
+        w.writerow(["run_id", "npv_final", "elapsed_seconds", "timestamp"])
+        w.writerow([1, repr(float(npvs[-1])), 1.0, "x"])
+
+
+def test_load_arm_layouts_runs_y_plano_igual_auc():
+    """B.12.1: base/runs/run_01 y base/run_01 dan la misma historia."""
+    import tempfile
+    from resbo.analysis.compare import load_arm
+    from resbo.analysis.metrics import auc
+    npvs = [1e7 + 1e5 * i for i in range(6)]
+    with tempfile.TemporaryDirectory() as td:
+        conv = [(1, max(npvs))]
+        _brazo_b12(os.path.join(td, "plano"), npvs, [1] * 6, conv)
+        _brazo_b12(os.path.join(td, "anidado"), npvs, [1] * 6, conv,
+                   layout="runs")
+        a = load_arm("a", os.path.join(td, "plano"))
+        b = load_arm("b", os.path.join(td, "anidado"))
+        assert a.sin_curvas == [] and b.sin_curvas == []
+        assert a.histories[1] == b.histories[1]
+        assert auc(a.histories[1]) == auc(b.histories[1])
+
+
+def test_historia_por_simulacion_incluye_ronda_cero():
+    """B.12.2: 4+3+3 sims -> 10 puntos; AUC = media del best-so-far."""
+    import tempfile
+    from resbo.analysis.compare import _historia
+    from resbo.analysis.metrics import auc
+    npvs = [1.4e7, 1.0e7, 1.2e7, 1.1e7,
+            1.5e7, 1.3e7, 1.25e7,
+            1.45e7, 1.35e7, 1.48e7]
+    iters = [0] * 4 + [1] * 3 + [2] * 3
+    with tempfile.TemporaryDirectory() as td:
+        base = os.path.join(td, "b")
+        _brazo_b12(base, npvs, iters, [(1, max(npvs[:7])), (2, max(npvs))])
+        h = _historia(os.path.join(base, "run_01"))
+        esperado = np.maximum.accumulate(np.asarray(npvs, float))
+        assert h is not None and len(h) == 10
+        assert [n for n, _ in h] == list(range(1, 11))
+        assert np.allclose([v for _, v in h], esperado)
+        assert abs(auc(h) - float(esperado.mean())) < 1e-6
+
+
+def test_historia_rechaza_convergence_inconsistente():
+    """B.12.2: convergence con ronda inexistente o best distinto -> None."""
+    import tempfile
+    from resbo.analysis.compare import _historia
+    npvs = [1e7, 1.1e7, 1.2e7]
+    with tempfile.TemporaryDirectory() as td:
+        b1 = os.path.join(td, "b1")
+        _brazo_b12(b1, npvs, [1] * 3, [(1, max(npvs) + 100)])
+        assert _historia(os.path.join(b1, "run_01")) is None
+        b2 = os.path.join(td, "b2")
+        _brazo_b12(b2, npvs, [1] * 3, [(9, max(npvs))])
+        assert _historia(os.path.join(b2, "run_01")) is None
+        b3 = os.path.join(td, "b3")
+        _brazo_b12(b3, npvs, [1] * 3, None)
+        assert _historia(os.path.join(b3, "run_01")) is None
+
+
 def test_crm_bhp_regressor_and_row_constraint():
     """Caso tipo Flow: el BHP de cada productor mueve su caudal entre corridas.
 
